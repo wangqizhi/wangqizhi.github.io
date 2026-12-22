@@ -460,12 +460,7 @@ section.timeline-shell {
 }
 
 .timeline-status.bottom {
-  position: absolute;
-  left: 0;
-  right: 0;
-  pointer-events: none;
-  z-index: 3;
-  bottom: 16px;
+  padding: 24px 0 88px;
 }
 
 .timeline-loading-overlay {

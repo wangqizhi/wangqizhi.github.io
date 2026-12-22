@@ -63,6 +63,7 @@ const defaultUiStrings = {
   loadingPrevYear: "Loading previous year...",
   loadingNextYear: "Loading next year...",
   clickToLoadPrevYear: "Click to load previous year",
+  clickToLoadNextYear: "Click to load next year",
   noMoreData: "No more data.",
   dataError: "Data error",
   loading: "Loading",
@@ -319,6 +320,9 @@ const App = () => {
   const [loadingPrev, setLoadingPrev] = useState(false);
   const [loadingNext, setLoadingNext] = useState(false);
   const [canAutoLoad, setCanAutoLoad] = useState(false);
+  const [atBottom, setAtBottom] = useState(false);
+  const [pendingLoadNext, setPendingLoadNext] = useState(false);
+  const [failedNextYear, setFailedNextYear] = useState<number | null>(null);
   const [animationsEnabled, setAnimationsEnabled] = useState(true);
   const [selectedGame, setSelectedGame] = useState<Game | null>(null);
   const [language, setLanguage] = useState<"en" | "zh">(getInitialLanguage);
@@ -453,7 +457,7 @@ const App = () => {
   useEffect(() => {
     const loadUiTranslations = async () => {
       try {
-        const response = await fetch("/data/i18n.json");
+        const response = await fetch("/data/i18n.json", { cache: "no-cache" });
         if (response.ok) {
           const data: Record<string, UiStrings> = await response.json();
           setUiTranslations((prev) => ({ ...prev, ...data }));
@@ -517,7 +521,7 @@ const App = () => {
   };
 
   const fetchYear = useCallback(async (year: number) => {
-    const response = await fetch(`/data/game-release/${year}.json`);
+    const response = await fetch(`/data/game-release/${year}.json`, { cache: "no-cache" });
     if (!response.ok) {
       throw new Error(`Failed to load ${year}.json`);
     }
@@ -527,7 +531,7 @@ const App = () => {
 
   const fetchShowcaseYear = useCallback(async (year: number): Promise<ShowcaseGroup[]> => {
     try {
-      const response = await fetch(`/data/showcase/${year}.json`);
+      const response = await fetch(`/data/showcase/${year}.json`, { cache: "no-cache" });
       if (!response.ok) {
         return [];
       }
@@ -572,7 +576,7 @@ const App = () => {
   useEffect(() => {
     const loadTranslations = async () => {
       try {
-        const response = await fetch("/data/game-trans.json");
+        const response = await fetch("/data/game-trans.json", { cache: "no-cache" });
         if (response.ok) {
           const translations: GameTranslation[] = await response.json();
           const translationMap = new Map<string, GameTranslation>();
@@ -596,7 +600,7 @@ const App = () => {
 
     const loadInitial = async () => {
       try {
-        const indexResponse = await fetch("/data/game-release/index.json");
+        const indexResponse = await fetch("/data/game-release/index.json", { cache: "no-cache" });
         if (!indexResponse.ok) {
           throw new Error("Failed to load release index.");
         }
@@ -728,27 +732,74 @@ const App = () => {
     }
     loadingNextRef.current = true;
     setLoadingNext(true);
+    setFailedNextYear(null);
 
     try {
       const entries = await fetchYear(nextYear);
-      const prevDates = new Set(timelineRef.current.map((group) => group.date));
-      const newItems = entries.filter((group) => !prevDates.has(group.date));
-      if (newItems.length) {
+      setTimelineState((prev) => {
+        const merged = prev.data.map((group) => ({ ...group }));
+        const indexByDate = new Map(merged.map((group, idx) => [group.date, idx]));
+        let changed = false;
+
+        entries.forEach((entry) => {
+          const existingIdx = indexByDate.get(entry.date);
+          if (existingIdx !== undefined) {
+            const existing = merged[existingIdx];
+            const existingTitles = new Set(existing.games.map((game) => game.title));
+            const extraGames = entry.games.filter((game) => !existingTitles.has(game.title));
+            if (extraGames.length) {
+              merged[existingIdx] = {
+                ...existing,
+                games: [...existing.games, ...extraGames],
+              };
+              changed = true;
+            }
+          } else {
+            merged.push(entry);
+            indexByDate.set(entry.date, merged.length - 1);
+            changed = true;
+          }
+        });
+
         // append 数据时只需要更新 data，firstItemIndex 保持不变
-        setTimelineState((prev) => ({
-          ...prev,
-          data: [...prev.data, ...newItems],
-        }));
-      }
+        return changed
+          ? {
+              ...prev,
+              data: sortGroupsByDate(merged),
+            }
+          : prev;
+      });
       setLoadedYears((prev) => (prev.includes(nextYear) ? prev : [...prev, nextYear]));
       setError(null);
     } catch (err) {
+      setFailedNextYear(nextYear);
       setError(err instanceof Error ? err.message : "Failed to load timeline.");
     } finally {
       loadingNextRef.current = false;
       setLoadingNext(false);
     }
   }, [canAutoLoad, fetchYear, loadedYears, nextYear]);
+
+  const handleEndReached = useCallback(() => {
+    if (!canAutoLoad) {
+      setPendingLoadNext(true);
+      return;
+    }
+    if (nextYear !== null && failedNextYear === nextYear) {
+      return;
+    }
+    void loadNext();
+  }, [canAutoLoad, failedNextYear, loadNext, nextYear]);
+
+  useEffect(() => {
+    if (!canAutoLoad || nextYear === null || loadingNextRef.current || failedNextYear === nextYear) {
+      return;
+    }
+    if (pendingLoadNext || atBottom) {
+      setPendingLoadNext(false);
+      void loadNext();
+    }
+  }, [atBottom, canAutoLoad, failedNextYear, loadNext, nextYear, pendingLoadNext]);
 
   const markUserInteraction = useCallback(() => {
     setAnimationsEnabled(false);
@@ -854,16 +905,21 @@ const App = () => {
   const viewDetailsLabel = useMemo(() => t("viewDetails"), [t]);
   const showError = Boolean(error) && !timeline.length;
 
-  // 向上：显示加载中、点击加载上一年、或没有更多数据
+  // 向上/向下：显示加载中、点击加载上/下一年、或没有更多数据
   const showTopStatus = Boolean(timeline.length) && canAutoLoad;
-  const showBottomStatus = Boolean(timeline.length) && canAutoLoad && (loadingNext || nextYear === null);
+  const showBottomStatus = Boolean(timeline.length) && canAutoLoad;
   const topStatusText = loadingPrev
     ? t("loadingPrevYear")
     : prevYear !== null
       ? t("clickToLoadPrevYear")
       : t("noMoreData");
-  const bottomStatusText = loadingNext ? t("loadingNextYear") : t("noMoreData");
+  const bottomStatusText = loadingNext
+    ? t("loadingNextYear")
+    : nextYear !== null
+      ? t("clickToLoadNextYear")
+      : t("noMoreData");
   const canClickLoadPrev = !loadingPrev && prevYear !== null;
+  const canClickLoadNext = !loadingNext && nextYear !== null;
 
   return (
     <>
@@ -976,7 +1032,9 @@ const App = () => {
                 firstItemIndex={firstItemIndex}
                 increaseViewportBy={1200}
                 computeItemKey={itemKey}
-                endReached={loadNext}
+                endReached={handleEndReached}
+                atBottomStateChange={setAtBottom}
+                atBottomThreshold={200}
                 rangeChanged={(range) => {
                   visibleRangeRef.current = range;
                 }}
@@ -1000,7 +1058,20 @@ const App = () => {
                   Footer: () =>
                     showBottomStatus ? (
                       <div className="timeline-status bottom" aria-live="polite">
-                        <span>{bottomStatusText}</span>
+                        {canClickLoadNext ? (
+                          <button
+                            className="load-prev-btn"
+                            onClick={() => {
+                              setFailedNextYear(null);
+                              void loadNext();
+                            }}
+                            disabled={loadingNext}
+                          >
+                            {bottomStatusText}
+                          </button>
+                        ) : (
+                          <span>{bottomStatusText}</span>
+                        )}
                       </div>
                     ) : null,
                 }}
